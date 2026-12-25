@@ -25,7 +25,7 @@ import onnxruntime as ort
 from PIL import Image
 
 from app.ml import registry
-from app.ml.geometry import order_polygon, polygon_iou, validate_polygon
+from app.ml.geometry import PreparedPolygon, order_polygon, validate_polygon
 from app.ml.registry import inference_providers, session_options
 
 DETECTOR_NAME = "parking-space-detector-v3"
@@ -81,39 +81,18 @@ def polygon_nms(
     """Greedy non-maximum suppression over rotated quadrilaterals.
 
     Exact polygon overlap is expensive and a dense car park produces hundreds of
-    candidates, so each pair is first tested with axis-aligned bounding boxes.
-    Two quadrilaterals whose bounding boxes do not overlap cannot overlap, which
-    removes almost every pair before the exact test runs.
+    candidates, so each polygon is prepared once, and pairs whose bounding boxes
+    do not meet never reach the exact test.
     """
     ordered = sorted(detections, key=lambda item: float(item["confidence"]), reverse=True)
-    bounds = [
-        (
-            min(x for x, _ in item["polygon"]),  # type: ignore[union-attr]
-            min(y for _, y in item["polygon"]),  # type: ignore[union-attr]
-            max(x for x, _ in item["polygon"]),  # type: ignore[union-attr]
-            max(y for _, y in item["polygon"]),  # type: ignore[union-attr]
-        )
-        for item in ordered
-    ]
     kept: list[dict[str, object]] = []
-    kept_bounds: list[tuple[float, float, float, float]] = []
-    for candidate, box in zip(ordered, bounds, strict=True):
-        suppressed = False
-        for other, other_box in zip(kept, kept_bounds, strict=True):
-            if (
-                box[0] >= other_box[2]
-                or box[2] <= other_box[0]
-                or box[1] >= other_box[3]
-                or box[3] <= other_box[1]
-            ):
-                continue
-            if polygon_iou(candidate["polygon"], other["polygon"]) >= iou_threshold:  # type: ignore[arg-type]
-                suppressed = True
-                break
-        if suppressed:
+    kept_shapes: list[PreparedPolygon] = []
+    for candidate in ordered:
+        shape = PreparedPolygon.of(candidate["polygon"])  # type: ignore[arg-type]
+        if any(shape.iou(other) >= iou_threshold for other in kept_shapes):
             continue
         kept.append(candidate)
-        kept_bounds.append(box)
+        kept_shapes.append(shape)
         if len(kept) >= limit:
             break
     return kept
