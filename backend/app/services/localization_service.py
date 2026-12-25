@@ -44,7 +44,7 @@ from app.ml.camera_fingerprint import (
     same_camera,
 )
 from app.ml.generalized_localizer import DetectorNotReadyError, GeneralizedDetector
-from app.ml.geometry import polygon_iou
+from app.ml.geometry import PreparedPolygon
 from app.ml.localization import LocalizerNotReadyError, SlotLocalizerPredictor
 
 # Share of independent detections a recalled layout must explain before it is
@@ -160,14 +160,11 @@ def layout_agreement(recalled: list[dict[str, object]], detected: list[dict[str,
     """
     if not recalled or len(detected) < MIN_CORROBORATING_DETECTIONS:
         return 0.0
-    explained = 0
-    for candidate in detected:
-        polygon = candidate["polygon"]
-        if any(
-            polygon_iou(polygon, slot["polygon"]) >= CORROBORATION_IOU  # type: ignore[arg-type]
-            for slot in recalled
-        ):
-            explained += 1
+    layout = [PreparedPolygon.of(slot["polygon"]) for slot in recalled]  # type: ignore[arg-type]
+    found = [PreparedPolygon.of(candidate["polygon"]) for candidate in detected]  # type: ignore[arg-type]
+    explained = sum(
+        1 for shape in found if any(shape.iou(slot) >= CORROBORATION_IOU for slot in layout)
+    )
     return explained / len(detected)
 
 
