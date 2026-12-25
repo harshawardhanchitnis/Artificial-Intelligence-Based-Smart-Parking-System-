@@ -33,7 +33,7 @@ from app.core.config import Settings
 from app.db.models import VerifiedLayout
 from app.ml.camera_fingerprint import CameraSignature, camera_signature, encode_structure
 from app.ml.generalized_localizer import DetectorNotReadyError, GeneralizedDetector
-from app.ml.geometry import order_polygon, polygon_iou
+from app.ml.geometry import PreparedPolygon, order_polygon
 
 # Lifecycle a camera's layout moves through, without human involvement.
 CALIBRATING = "calibrating"
@@ -76,6 +76,18 @@ class BayTrack:
 
     corners: list[np.ndarray] = field(default_factory=list)
     confidences: list[float] = field(default_factory=list)
+    _shape: PreparedPolygon | None = field(default=None, repr=False)
+
+    def add(self, polygon: list[list[float]], confidence: float) -> None:
+        self.corners.append(np.asarray(polygon, dtype=np.float64))
+        self.confidences.append(confidence)
+        self._shape = None
+
+    def shape(self) -> PreparedPolygon:
+        """The mean polygon, prepared for overlap tests and kept until the next observation."""
+        if self._shape is None:
+            self._shape = PreparedPolygon.of(self.mean_polygon())
+        return self._shape
 
     @property
     def seen(self) -> int:
@@ -141,22 +153,21 @@ def calibrate_from_frames(
         claimed: set[int] = set()
         for detection in detections:
             polygon = detection["polygon"]
+            shape = PreparedPolygon.of(polygon)  # type: ignore[arg-type]
             confidence = float(detection.get("localization_confidence", 0.0))
             best_index, best_overlap = -1, 0.0
             for index, track in enumerate(tracks):
                 if index in claimed:
                     continue
-                overlap = polygon_iou(polygon, track.mean_polygon())  # type: ignore[arg-type]
+                overlap = shape.iou(track.shape())
                 if overlap > best_overlap:
                     best_index, best_overlap = index, overlap
             if best_index >= 0 and best_overlap >= TRACK_IOU:
-                tracks[best_index].corners.append(np.asarray(polygon, dtype=np.float64))
-                tracks[best_index].confidences.append(confidence)
+                tracks[best_index].add(polygon, confidence)  # type: ignore[arg-type]
                 claimed.add(best_index)
             else:
                 track = BayTrack()
-                track.corners.append(np.asarray(polygon, dtype=np.float64))
-                track.confidences.append(confidence)
+                track.add(polygon, confidence)  # type: ignore[arg-type]
                 tracks.append(track)
 
     frame_count = len(frames)
@@ -216,14 +227,9 @@ def layout_still_describes(
     detections = detector.detect(frame)
     if not detections or not stored:
         return True, 0.0
-    explained = sum(
-        1
-        for detection in detections
-        if any(
-            polygon_iou(detection["polygon"], slot["polygon"]) >= TRACK_IOU  # type: ignore[arg-type]
-            for slot in stored
-        )
-    )
+    layout = [PreparedPolygon.of(slot["polygon"]) for slot in stored]  # type: ignore[arg-type]
+    found = [PreparedPolygon.of(detection["polygon"]) for detection in detections]  # type: ignore[arg-type]
+    explained = sum(1 for shape in found if any(shape.iou(slot) >= TRACK_IOU for slot in layout))
     agreement = explained / len(detections)
     return agreement >= DRIFT_AGREEMENT, agreement
 
