@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import atan2
+from math import atan2, isfinite
 
 import cv2
 import numpy as np
@@ -28,20 +28,19 @@ def polygon_area(polygon: list[list[float]]) -> float:
     return float(abs(np.dot(x, np.roll(y, 1)) - np.dot(y, np.roll(x, 1))) / 2.0)
 
 
-def _orientation(a: np.ndarray, b: np.ndarray, c: np.ndarray) -> float:
-    first = b - a
-    second = c - a
-    return float(first[0] * second[1] - first[1] * second[0])
+def _orientation(a: list[float], b: list[float], c: list[float]) -> float:
+    return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
 
 
-def _segments_intersect(a: np.ndarray, b: np.ndarray, c: np.ndarray, d: np.ndarray) -> bool:
+def _segments_intersect(a: list[float], b: list[float], c: list[float], d: list[float]) -> bool:
     return (_orientation(a, b, c) * _orientation(a, b, d) < 0) and (
         _orientation(c, d, a) * _orientation(c, d, b) < 0
     )
 
 
 def polygon_self_intersects(polygon: list[list[float]]) -> bool:
-    points = np.asarray(polygon, dtype=np.float64)
+    # Plain floats: numpy costs more than the arithmetic for a handful of points.
+    points = [[float(point[0]), float(point[1])] for point in polygon]
     count = len(points)
     if count < 4:
         return False
@@ -67,10 +66,7 @@ def order_polygon(polygon: list[list[float]]) -> list[list[float]]:
     center_y = sum(point[1] for point in points) / len(points)
     ordered = sorted(points, key=lambda point: atan2(point[1] - center_y, point[0] - center_x))
     start = min(range(len(ordered)), key=lambda index: ordered[index][0] + ordered[index][1])
-    ordered = ordered[start:] + ordered[:start]
-    if polygon_area(ordered) == 0:
-        return ordered
-    return ordered
+    return ordered[start:] + ordered[:start]
 
 
 def validate_polygon(polygon: list[list[float]]) -> GeometryQuality:
@@ -78,7 +74,7 @@ def validate_polygon(polygon: list[list[float]]) -> GeometryQuality:
         return GeometryQuality(False, 0.0, False, "fewer_than_three_points")
     if any(len(point) != 2 for point in polygon):
         return GeometryQuality(False, 0.0, False, "invalid_point")
-    if any(not np.isfinite(float(value)) for point in polygon for value in point):
+    if any(not isfinite(float(value)) for point in polygon for value in point):
         return GeometryQuality(False, 0.0, False, "non_finite_coordinate")
     if any(not 0.0 <= float(value) <= 1.0 for point in polygon for value in point):
         return GeometryQuality(False, 0.0, False, "coordinate_out_of_bounds")
@@ -223,14 +219,38 @@ def rectify_slot(
     return rectify_slots(image, [polygon], size=size)[0]
 
 
+@dataclass(frozen=True)
+class PreparedPolygon:
+    """A polygon with its ordering, area and bounding box worked out once.
+
+    Loops that compare every detection with every bay spend most of their time
+    repeating that work, so they prepare each polygon first and call ``iou``.
+    """
+
+    points: np.ndarray
+    area: float
+    box: tuple[float, float, float, float]
+
+    @classmethod
+    def of(cls, polygon: list[list[float]]) -> PreparedPolygon:
+        points = np.asarray(order_polygon(polygon), dtype=np.float32)
+        left, top = points.min(axis=0).tolist()
+        right, bottom = points.max(axis=0).tolist()
+        return cls(points, float(cv2.contourArea(points)), (left, top, right, bottom))
+
+    def iou(self, other: PreparedPolygon) -> float:
+        """Overlap of two convex polygons; those whose boxes do not meet cannot overlap."""
+        left, top, right, bottom = self.box
+        other_left, other_top, other_right, other_bottom = other.box
+        if left >= other_right or right <= other_left or top >= other_bottom or bottom <= other_top:
+            return 0.0
+        if self.area <= 0 or other.area <= 0:
+            return 0.0
+        intersection, _ = cv2.intersectConvexConvex(self.points, other.points)
+        union = self.area + other.area - float(intersection)
+        return float(intersection) / union if union > 0 else 0.0
+
+
 def polygon_iou(first: list[list[float]], second: list[list[float]]) -> float:
-    """Fast convex-polygon IoU for validation and proposal suppression."""
-    first_points = np.asarray(order_polygon(first), dtype=np.float32)
-    second_points = np.asarray(order_polygon(second), dtype=np.float32)
-    first_area = float(cv2.contourArea(first_points))
-    second_area = float(cv2.contourArea(second_points))
-    if first_area <= 0 or second_area <= 0:
-        return 0.0
-    intersection, _ = cv2.intersectConvexConvex(first_points, second_points)
-    union = first_area + second_area - float(intersection)
-    return float(intersection) / union if union > 0 else 0.0
+    """Convex-polygon IoU for one pair. In a loop, prepare the polygons once instead."""
+    return PreparedPolygon.of(first).iou(PreparedPolygon.of(second))
