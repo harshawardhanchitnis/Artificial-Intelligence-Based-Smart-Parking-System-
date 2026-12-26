@@ -3,10 +3,12 @@ FROM python:3.13-slim
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
-WORKDIR /app
+# Same layout as the repository: the app reads VERSION from the folder above backend/.
+COPY VERSION /app/VERSION
+WORKDIR /app/backend
 
-COPY pyproject.toml ./
-COPY app ./app
+COPY backend/pyproject.toml ./
+COPY backend/app ./app
 RUN python -m pip install --no-cache-dir .
 
 RUN mkdir -p /app/data/app
