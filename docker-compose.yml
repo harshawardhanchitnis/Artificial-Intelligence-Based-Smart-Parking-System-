@@ -12,6 +12,8 @@ services:
       CORS_ORIGINS: http://localhost:3000
     volumes:
       - "${PARKING_DATA_ROOT}:/datasets:ro"
+      # The app writes uploads and results here; the datasets and models stay read-only.
+      - "${PARKING_DATA_ROOT}/media:/datasets/media"
       - ./data/app:/app/data/app
     ports:
       - "8000:8000"
